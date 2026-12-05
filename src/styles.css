@@ -1,0 +1,230 @@
+:root {
+  color-scheme: dark;
+  --bg: #101210;
+  --panel: #181b18;
+  --line: #2c332c;
+  --text: #eceae2;
+  --muted: #9aa194;
+  --danger: #e7b2a8;
+  --ok: #c9d7b8;
+  --button: #f2f0e8;
+  --button-text: #141613;
+  font-family: "Segoe UI", system-ui, sans-serif;
+  font-size: 16px;
+  line-height: 1.45;
+  background: var(--bg);
+  color: var(--text);
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+}
+
+button, input { font: inherit; color: inherit; }
+
+button {
+  background: var(--button);
+  color: var(--button-text);
+  border: 0;
+  border-radius: 8px;
+  padding: 0.55rem 0.9rem;
+  cursor: pointer;
+}
+
+button:disabled { opacity: 0.45; cursor: default; }
+
+button.ghost, button.text {
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--line);
+}
+
+button.text {
+  border: 0;
+  padding: 0.2rem 0.35rem;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.screen {
+  max-width: 860px;
+  margin: 0 auto;
+  padding: 28px 28px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.top { display: flex; justify-content: space-between; gap: 16px; }
+
+.mark {
+  margin: 0;
+  font-size: 1.7rem;
+  letter-spacing: -0.04em;
+}
+
+.lede, .muted, .hint, .status { color: var(--muted); }
+
+.lede { margin: 0.2rem 0 0; max-width: 42rem; }
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 16px;
+}
+
+.url-row, .split, .actions, .foot, .tool-line, .segment {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.url-row input, .split code {
+  flex: 1;
+  min-width: 0;
+}
+
+input[type="text"], .url-row input, code {
+  background: #101210;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.55rem 0.7rem;
+}
+
+.url-row input { width: 100%; }
+
+code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.82rem;
+}
+
+.stack { display: flex; flex-direction: column; gap: 14px; }
+
+.field { display: flex; flex-direction: column; gap: 6px; }
+
+.segment button {
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--line);
+}
+
+.segment button[aria-pressed="true"] {
+  background: var(--button);
+  color: var(--button-text);
+  border-color: transparent;
+}
+
+.result-head {
+  display: grid;
+  grid-template-columns: 168px 1fr;
+  gap: 14px;
+  margin-bottom: 12px;
+}
+
+.result-head img, .thumb-fallback {
+  width: 168px;
+  height: 94px;
+  object-fit: cover;
+  border-radius: 8px;
+  background: #101210;
+}
+
+.result-head h1 {
+  margin: 0.15rem 0;
+  font-size: 1.15rem;
+  font-weight: 600;
+}
+
+.chip {
+  display: inline-block;
+  margin: 0;
+  padding: 0.05rem 0.4rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 0.75rem;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.choice {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.choice.on { border-color: #d7dece; }
+
+.choice span { display: flex; flex-direction: column; }
+.choice small { color: var(--muted); }
+
+.tools { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 12px; }
+.tool-line { justify-content: space-between; font-size: 0.92rem; }
+
+.bar {
+  height: 6px;
+  background: #101210;
+  border-radius: 99px;
+  overflow: hidden;
+  margin-top: 6px;
+}
+
+.bar span {
+  display: block;
+  height: 100%;
+  background: var(--button);
+}
+
+.foot {
+  flex-wrap: wrap;
+  color: var(--muted);
+  font-size: 0.88rem;
+  margin-top: 8px;
+}
+
+.check { display: flex; gap: 6px; align-items: center; }
+
+.error { color: var(--danger); margin: 0; }
+.ok { color: var(--ok); margin: 0; }
+.hint, .status { margin: 0; font-size: 0.88rem; }
+.banner { padding: 12px 28px 0; }
+
+.log summary { cursor: pointer; color: var(--muted); }
+.log pre {
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  background: #101210;
+  border-radius: 8px;
+  padding: 10px;
+  font-size: 0.78rem;
+}
+
+.sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  border: 0;
+}
