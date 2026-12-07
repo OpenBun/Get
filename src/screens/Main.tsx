@@ -4,12 +4,15 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { asError } from "../lib/errors";
 import {
   cancelDownload,
+  enqueueDownload,
   getSettings,
+  listDownloads,
   onDownloadProgress,
+  onDownloadQueue,
   probeUrl,
   setSettings,
-  startDownload,
   updateYtDlp,
+  type DownloadJob,
   type DownloadProgress,
   type Probe,
   type Settings,
@@ -27,9 +30,9 @@ export function Main({ status, onReinstall, onToolsChanged }: Props) {
   const [url, setUrl] = useState("");
   const [probe, setProbe] = useState<Probe | null>(null);
   const [formatId, setFormatId] = useState("single");
-  const [phase, setPhase] = useState<"idle" | "probing" | "downloading">("idle");
+  const [phase, setPhase] = useState<"idle" | "probing">("idle");
   const [progress, setProgress] = useState<DownloadProgress | null>(null);
-  const [savedPath, setSavedPath] = useState<string | null>(null);
+  const [jobs, setJobs] = useState<DownloadJob[]>([]);
   const [message, setMessage] = useState("");
   const [log, setLog] = useState("");
   const [lines, setLines] = useState<string[]>([]);
@@ -37,18 +40,48 @@ export function Main({ status, onReinstall, onToolsChanged }: Props) {
   const [ytdlpVersion, setYtdlpVersion] = useState(status.ytdlpVersion);
 
   useEffect(() => {
-    let stop: (() => void) | undefined;
+    const stops: Array<() => void> = [];
     let cancelled = false;
     onDownloadProgress((next) => {
-      setProgress(next);
+      setProgress((prev) =>
+        prev?.jobId === next.jobId
+          ? {
+              ...next,
+              percent: next.percent ?? prev.percent ?? null,
+              speed: next.speed ?? prev.speed ?? null,
+              eta: next.eta ?? prev.eta ?? null,
+            }
+          : next,
+      );
+      setJobs((current) =>
+        current.map((job) =>
+          job.id === next.jobId
+            ? {
+                ...job,
+                percent: next.percent ?? job.percent,
+                speed: next.speed ?? job.speed,
+                eta: next.eta ?? job.eta,
+              }
+            : job,
+        ),
+      );
       setLines((current) => [...current.slice(-80), next.line]);
     }).then((unlisten) => {
       if (cancelled) unlisten();
-      else stop = unlisten;
+      else stops.push(unlisten);
     });
+    onDownloadQueue((next) => setJobs(next)).then((unlisten) => {
+      if (cancelled) unlisten();
+      else stops.push(unlisten);
+    });
+    listDownloads()
+      .then((loaded) => {
+        if (!cancelled) setJobs(loaded);
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
-      stop?.();
+      for (const stop of stops) stop();
     };
   }, []);
 
@@ -69,14 +102,11 @@ export function Main({ status, onReinstall, onToolsChanged }: Props) {
 
   async function analyze(event: FormEvent) {
     event.preventDefault();
-    if (!settings || phase === "downloading") return;
+    if (!settings || phase === "probing") return;
     setPhase("probing");
     setMessage("");
     setLog("");
     setProbe(null);
-    setSavedPath(null);
-    setProgress(null);
-    setLines([]);
     try {
       await persist({ ...settings, lastUrl: url.trim() });
       const result = await probeUrl(url.trim());
@@ -96,27 +126,19 @@ export function Main({ status, onReinstall, onToolsChanged }: Props) {
 
   async function download() {
     if (!settings || !probe) return;
-    setPhase("downloading");
     setMessage("");
     setLog("");
-    setSavedPath(null);
-    setProgress(null);
     setLines([]);
     try {
       await persist(settings);
-      const result = await startDownload(url.trim(), formatId);
-      setSavedPath(result.path ?? result.folder);
-      setMessage("Saved.");
+      await enqueueDownload(url.trim(), formatId, probe.title);
+      setMessage("Added to queue.");
+      setUrl("");
+      setProbe(null);
     } catch (caught) {
       const failure = asError(caught);
-      if (!failure.cancelled) {
-        setMessage(failure.message);
-        setLog(failure.log);
-      } else {
-        setMessage("Download cancelled.");
-      }
-    } finally {
-      setPhase("idle");
+      setMessage(failure.message);
+      setLog(failure.log);
     }
   }
 
@@ -160,8 +182,12 @@ export function Main({ status, onReinstall, onToolsChanged }: Props) {
     }
   }
 
-  const busy = phase !== "idle";
-  const percent = progress?.percent;
+  const probing = phase === "probing";
+  const active = jobs.find((job) => job.status === "running") ?? null;
+  const percent = active
+    ? (progress?.jobId === active.id ? progress.percent : null) ?? active.percent
+    : null;
+  const activeProgress = progress?.jobId === active?.id ? progress : null;
 
   return (
     <main className="screen">
@@ -183,10 +209,10 @@ export function Main({ status, onReinstall, onToolsChanged }: Props) {
           placeholder="https://"
           spellCheck={false}
           autoCapitalize="off"
-          disabled={phase === "downloading"}
+          disabled={probing}
         />
-        <button type="submit" disabled={busy || url.trim() === ""}>
-          {phase === "probing" ? "Looking…" : "Analyze"}
+        <button type="submit" disabled={probing || url.trim() === ""}>
+          {probing ? "Looking…" : "Analyze"}
         </button>
       </form>
 
@@ -212,7 +238,7 @@ export function Main({ status, onReinstall, onToolsChanged }: Props) {
               </p>
             </div>
           </div>
-          <fieldset disabled={phase === "downloading"}>
+          <fieldset disabled={probing}>
             <legend className="sr">Format</legend>
             {probe.formats.map((format) => (
               <label key={format.id} className={format.id === formatId ? "choice on" : "choice"}>
@@ -238,7 +264,7 @@ export function Main({ status, onReinstall, onToolsChanged }: Props) {
           <span>Save to</span>
           <div className="split">
             <code>{settings?.saveDir || "…"}</code>
-            <button type="button" onClick={() => void chooseFolder()} disabled={busy || !settings}>
+            <button type="button" onClick={() => void chooseFolder()} disabled={probing || !settings}>
               Browse
             </button>
           </div>
@@ -257,7 +283,7 @@ export function Main({ status, onReinstall, onToolsChanged }: Props) {
                 key={mode}
                 type="button"
                 aria-pressed={settings?.cookiesMode === mode}
-                disabled={!settings || phase === "downloading"}
+                disabled={!settings || probing}
                 onClick={() => settings && void persist({ ...settings, cookiesMode: mode })}
               >
                 {label}
@@ -267,7 +293,7 @@ export function Main({ status, onReinstall, onToolsChanged }: Props) {
           {settings?.cookiesMode === "file" ? (
             <div className="split">
               <code>{settings.cookiesPath || "No file chosen"}</code>
-              <button type="button" onClick={() => void chooseCookies()} disabled={phase === "downloading"}>
+              <button type="button" onClick={() => void chooseCookies()} disabled={probing}>
                 Choose
               </button>
             </div>
@@ -279,39 +305,69 @@ export function Main({ status, onReinstall, onToolsChanged }: Props) {
       </section>
 
       <div className="actions">
-        {phase === "downloading" ? (
-          <button type="button" className="ghost" onClick={() => void cancelDownload()}>
-            Cancel
-          </button>
-        ) : (
-          <button type="button" onClick={() => void download()} disabled={!probe || busy}>
-            Download
-          </button>
-        )}
-        {savedPath ? (
-          <button type="button" className="ghost" onClick={() => void revealItemInDir(savedPath)}>
-            Show in folder
-          </button>
-        ) : null}
+        <button type="button" onClick={() => void download()} disabled={!probe || probing}>
+          Download
+        </button>
       </div>
 
-      {phase === "downloading" || percent != null ? (
-        <div className="bar progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent ?? undefined}>
-          <span style={{ width: `${percent ?? 8}%` }} />
+      {active ? (
+        <div className="progress-block">
+          <div
+            className="bar progress"
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={percent ?? undefined}
+            aria-label="Download progress"
+          >
+            <span style={{ width: `${Math.min(100, Math.max(0, percent ?? 0))}%` }} />
+          </div>
+          <p className="status">
+            {[
+              percent != null ? `${percent.toFixed(1)}%` : "Starting…",
+              activeProgress?.speed ?? active.speed,
+              (activeProgress?.eta ?? active.eta) ? `ETA ${activeProgress?.eta ?? active.eta}` : null,
+              active.title,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </p>
         </div>
       ) : null}
-      {progress && phase === "downloading" ? (
-        <p className="status">
-          {[
-            percent != null ? `${percent.toFixed(1)}%` : null,
-            progress.speed,
-            progress.eta ? `ETA ${progress.eta}` : null,
-          ]
-            .filter(Boolean)
-            .join(" · ") || progress.status}
+
+      {jobs.length > 0 ? (
+        <section className="panel stack downloads">
+          <h2 className="section-title">Downloads</h2>
+          <ul className="job-list">
+            {[...jobs].reverse().map((job) => (
+              <li key={job.id} className="job-row">
+                <div className="job-main">
+                  <strong>{job.title}</strong>
+                  <span className="muted">{jobLabel(job)}</span>
+                </div>
+                <div className="job-actions">
+                  {job.status === "queued" || job.status === "running" ? (
+                    <button type="button" className="ghost" onClick={() => void cancelDownload(job.id)}>
+                      Cancel
+                    </button>
+                  ) : null}
+                  {job.status === "done" && job.path ? (
+                    <button type="button" className="ghost" onClick={() => void revealItemInDir(job.path!)}>
+                      Show in folder
+                    </button>
+                  ) : null}
+                </div>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
+      {message ? (
+        <p className={message === "Added to queue." || message.startsWith("yt-dlp is") ? "ok" : "error"}>
+          {message}
         </p>
       ) : null}
-      {message ? <p className={message === "Saved." ? "ok" : "error"}>{message}</p> : null}
       {log || lines.length > 0 ? (
         <details className="log">
           <summary>Technical log</summary>
@@ -325,7 +381,7 @@ export function Main({ status, onReinstall, onToolsChanged }: Props) {
           <input
             type="checkbox"
             checked={settings?.ytdlpChannel === "nightly"}
-            disabled={!settings || updating || phase === "downloading"}
+            disabled={!settings || updating}
             onChange={(event) =>
               settings &&
               void persist({
@@ -336,15 +392,26 @@ export function Main({ status, onReinstall, onToolsChanged }: Props) {
           />
           Nightly
         </label>
-        <button type="button" className="text" onClick={() => void update()} disabled={updating || busy}>
+        <button type="button" className="text" onClick={() => void update()} disabled={updating || probing}>
           {updating ? "Updating…" : "Update yt-dlp"}
         </button>
-        <button type="button" className="text" onClick={onReinstall} disabled={busy}>
+        <button type="button" className="text" onClick={onReinstall} disabled={probing}>
           Reinstall tools
         </button>
       </footer>
     </main>
   );
+}
+
+function jobLabel(job: DownloadJob): string {
+  if (job.status === "queued") return "Queued";
+  if (job.status === "running") {
+    return job.percent != null ? `${job.percent.toFixed(1)}%` : "Downloading…";
+  }
+  if (job.status === "done") return "Saved";
+  if (job.status === "cancelled") return "Cancelled";
+  if (job.status === "failed") return job.error || "Failed";
+  return job.status;
 }
 
 function clock(seconds: number | null): string {

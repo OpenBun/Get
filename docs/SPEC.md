@@ -17,12 +17,12 @@ Downloads, cookies, and extractor binaries never leave the machine except:
 
 There is no Get backend, no CORS proxy, no hosted API, no analytics, no account.
 
-### 1.1 In v1
+### 1.1 In v1 / v1.1
 
-- One URL at a time
-- YouTube, Dailymotion, public Facebook, public Instagram
+- YouTube, Dailymotion, public Facebook (including Reels), public Instagram (including Reels)
 - Video (merged MP4 when needed) and audio-only
 - Progress, cancel, clear errors
+- **Background queue (v1.1):** enqueue multiple single-URL jobs; one yt-dlp runs at a time (cap 10 active/queued)
 - First-run download of yt-dlp, ffmpeg, and QuickJS from official releases (checksum verified)
 - In-app **Update yt-dlp**
 - Optional `cookies.txt` for login-walled / age-gated videos
@@ -31,7 +31,8 @@ There is no Get backend, no CORS proxy, no hosted API, no analytics, no account.
 
 ### 1.2 Not in v1
 
-- Playlists, channels, batch queue
+- Playlists, channels, paste-many batch import
+- Parallel concurrent yt-dlp processes
 - Browser extension
 - Chrome / Edge cookie reading (unreliable on Windows; looks hostile)
 - Hosted proxy or API
@@ -92,7 +93,7 @@ Do **not** use Electron. Do **not** reimplement site extractors.
                   │ Tauri IPC
 ┌─────────────────▼───────────────────────┐
 │  Rust commands                          │
-│  probe_url · start_download · cancel    │
+│  probe_url · enqueue_download · cancel  │
 │  update_ytdlp · setup_tools · settings  │
 └─────────────────┬───────────────────────┘
                   │ spawn, stdout JSON
@@ -113,8 +114,9 @@ Binaries live under the OS app-data directory (`dirs::data_dir()/get/bin/`), not
 | `tools_status` | Which binaries exist; versions |
 | `install_tools` | Download + verify checksums; emit `tools-progress` |
 | `probe_url` | `yt-dlp -J --no-download` → title, thumbnail, duration, formats |
-| `start_download` | Spawn yt-dlp with chosen format; emit `download-progress` |
-| `cancel_download` | Kill the process **group** (Windows: job object) |
+| `enqueue_download` | Queue a job; worker runs one yt-dlp at a time; emit `download-progress` + `download-queue` |
+| `list_downloads` | Snapshot of queued / running / finished jobs |
+| `cancel_download` | Cancel by job id (drop from queue or kill active process group) |
 | `update_ytdlp` | `yt-dlp -U` or fetch GitHub asset (stable / nightly from settings) |
 | `pick_folder` | Native folder dialog |
 | `pick_cookies` | Native file dialog for `cookies.txt` |
@@ -125,7 +127,8 @@ Binaries live under the OS app-data directory (`dirs::data_dir()/get/bin/`), not
 | Event | Payload (conceptual) |
 |-------|----------------------|
 | `tools-progress` | binary name, percent, status text |
-| `download-progress` | percent, speed, ETA, status line |
+| `download-progress` | jobId, percent, speed, ETA, status line |
+| `download-queue` | full job list snapshot |
 | `download-done` | output path |
 | `download-error` | mapped message + raw log |
 
@@ -177,7 +180,7 @@ Playlists, `/shorts` playlists, and channel URLs: reject or treat as a single vi
    - Discrete heights **360 / 720 / 1080** when present
    - **Audio** — `ba/b` (m4a, or mp3 via ffmpeg)
 5. User picks save folder (remember last).
-6. `start_download` immediately after the user confirms. Do **not** keep a stale format list around; Instagram/Facebook CDN URLs expire.
+6. `enqueue_download` immediately after the user confirms. Do **not** keep a stale format list around; Instagram/Facebook CDN URLs expire.
 7. Progress: percent, speed, ETA. Cancel always available.
 8. Success: “Show in folder.” Failure: mapped error (section 9) plus collapsible technical log.
 
@@ -356,7 +359,7 @@ README documents:
 2. Rust: app-data paths, settings JSON, process spawn/kill.
 3. `install_tools` + Setup screen (yt-dlp, then ffmpeg, then qjs).
 4. `probe_url` + Main analyze/result UI.
-5. `start_download` + progress + cancel + folder picker.
+5. `enqueue_download` + progress + cancel + folder picker.
 6. Cookies options + Facebook impersonation retry.
 7. Error mapping + Update yt-dlp.
 8. README, LICENSE, THIRD_PARTY, `.gitignore`.

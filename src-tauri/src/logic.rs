@@ -166,51 +166,75 @@ pub struct DownloadPlan {
     pub selector: String,
     pub merge_mp4: bool,
     pub extract_audio: bool,
+    pub embed_metadata: bool,
 }
 
-pub fn download_plan(format_id: &str, ffmpeg: bool) -> Result<DownloadPlan, ApiError> {
+pub fn download_plan(format_id: &str, ffmpeg: bool, site: Site) -> Result<DownloadPlan, ApiError> {
     let needs_merge = matches!(format_id, "merge" | "h1080" | "h720" | "h360");
     if needs_merge && !ffmpeg {
         return Err(ApiError::msg(
             "ffmpeg is missing. Use “single file” or re-run setup.",
         ));
     }
+    // Instagram/Facebook already ship progressive MP4; preferring bv*+ba remuxes and often corrupts.
+    let progressive_first = matches!(site, Site::Instagram | Site::Facebook);
+    let embed_metadata = !progressive_first;
     let plan = match format_id {
         "merge" => DownloadPlan {
-            selector: "bv*+ba/b".into(),
+            selector: if progressive_first {
+                "b/bv*+ba".into()
+            } else {
+                "bv*+ba/b".into()
+            },
             merge_mp4: true,
             extract_audio: false,
+            embed_metadata,
         },
         "h1080" => DownloadPlan {
-            selector: "bv*[height<=1080]+ba/b".into(),
+            selector: height_selector(1080, progressive_first),
             merge_mp4: true,
             extract_audio: false,
+            embed_metadata,
         },
         "h720" => DownloadPlan {
-            selector: "bv*[height<=720]+ba/b".into(),
+            selector: height_selector(720, progressive_first),
             merge_mp4: true,
             extract_audio: false,
+            embed_metadata,
         },
         "h360" => DownloadPlan {
-            selector: "bv*[height<=360]+ba/b".into(),
+            selector: height_selector(360, progressive_first),
             merge_mp4: true,
             extract_audio: false,
+            embed_metadata,
         },
         "single" => DownloadPlan {
             selector: "b[ext=mp4]/b".into(),
             merge_mp4: false,
             extract_audio: false,
+            embed_metadata,
         },
         "audio" => DownloadPlan {
             selector: "ba/b".into(),
             merge_mp4: false,
             extract_audio: ffmpeg,
+            embed_metadata,
         },
         _ => {
             return Err(ApiError::msg("Choose a format from the list."));
         }
     };
     Ok(plan)
+}
+
+fn height_selector(height: u64, progressive_first: bool) -> String {
+    if progressive_first {
+        format!(
+            "b[height<={height}][ext=mp4]/b[height<={height}]/bv*[height<={height}]+ba/b"
+        )
+    } else {
+        format!("bv*[height<={height}]+ba/b")
+    }
 }
 
 pub fn map_error(log: &str) -> String {
@@ -300,7 +324,7 @@ pub fn impersonation_unavailable(log: &str) -> bool {
     lower.contains("impersonate target") || lower.contains("no impersonate")
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Default)]
 pub struct ProgressSnap {
     pub percent: Option<f64>,
     pub speed: Option<String>,
@@ -313,12 +337,13 @@ pub fn parse_progress(line: &str) -> ProgressSnap {
         .and_then(|re| re.captures(line))
         .and_then(|cap| cap.get(1))
         .and_then(|m| m.as_str().parse::<f64>().ok());
-    let speed = Regex::new(r"\sat\s+(\S+)")
+    // "at 1.2MiB/s" or "in 00:01 at 1.2MiB/s"
+    let speed = Regex::new(r"\bat\s+(\S+/s)\b")
         .ok()
         .and_then(|re| re.captures(line))
         .and_then(|cap| cap.get(1))
         .map(|m| m.as_str().to_string())
-        .filter(|s| s != "Unknown");
+        .filter(|s| s != "Unknown/s");
     let eta = Regex::new(r"\bETA\s+(\S+)")
         .ok()
         .and_then(|re| re.captures(line))
@@ -387,6 +412,30 @@ mod tests {
     }
 
     #[test]
+    fn classifies_instagram_and_facebook_reels() {
+        assert_eq!(
+            classify("https://www.instagram.com/reel/CxYz123AbCd/").unwrap(),
+            Site::Instagram
+        );
+        assert_eq!(
+            classify("https://instagram.com/reel/CxYz123AbCd").unwrap(),
+            Site::Instagram
+        );
+        assert_eq!(
+            classify("https://www.facebook.com/reel/1234567890").unwrap(),
+            Site::Facebook
+        );
+        assert_eq!(
+            classify("https://m.facebook.com/reel/1234567890/").unwrap(),
+            Site::Facebook
+        );
+        assert_eq!(
+            classify("https://fb.watch/abcdefghi/").unwrap(),
+            Site::Facebook
+        );
+    }
+
+    #[test]
     fn rejects_other_hosts_and_playlists() {
         assert!(classify("https://vimeo.com/1").is_err());
         assert!(classify("https://www.youtube.com/playlist?list=PL123").is_err());
@@ -411,6 +460,20 @@ mod tests {
     }
 
     #[test]
+    fn parses_download_progress_line() {
+        let snap = parse_progress(
+            "[download]  45.5% of  10.00MiB at  1.25MiB/s ETA 00:04",
+        );
+        assert_eq!(snap.percent, Some(45.5));
+        assert_eq!(snap.speed.as_deref(), Some("1.25MiB/s"));
+        assert_eq!(snap.eta.as_deref(), Some("00:04"));
+        let done = parse_progress("[download] 100% of 1.00MiB in 00:01 at 1.00MiB/s");
+        assert_eq!(done.percent, Some(100.0));
+        assert_eq!(done.speed.as_deref(), Some("1.00MiB/s"));
+        assert!(parse_progress("[youtube] Extracting URL").percent.is_none());
+    }
+
+    #[test]
     fn offers_heights_only_when_present() {
         let info = serde_json::json!({
             "formats": [
@@ -426,5 +489,17 @@ mod tests {
         assert!(ids.contains(&"h720".to_string()));
         assert!(!ids.contains(&"h1080".to_string()));
         assert!(ids.contains(&"single".to_string()));
+    }
+
+    #[test]
+    fn instagram_prefers_progressive_mp4() {
+        let ig = download_plan("h720", true, Site::Instagram).unwrap();
+        assert!(ig.selector.starts_with("b[height<=720]"));
+        assert!(!ig.embed_metadata);
+        let yt = download_plan("h720", true, Site::YouTube).unwrap();
+        assert_eq!(yt.selector, "bv*[height<=720]+ba/b");
+        assert!(yt.embed_metadata);
+        let best = download_plan("merge", true, Site::Instagram).unwrap();
+        assert_eq!(best.selector, "b/bv*+ba");
     }
 }

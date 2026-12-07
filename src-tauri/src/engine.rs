@@ -1,4 +1,3 @@
-use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,21 +12,47 @@ use crate::logic::{self, FormatOption};
 use crate::paths;
 use crate::tools;
 
+const MAX_ACTIVE_QUEUE: usize = 10;
+
 pub struct DownloadState {
-    pub active: Arc<Mutex<Option<ActiveDownload>>>,
+    pub inner: Arc<Mutex<QueueInner>>,
 }
 
 impl Default for DownloadState {
     fn default() -> Self {
         Self {
-            active: Arc::new(Mutex::new(None)),
+            inner: Arc::new(Mutex::new(QueueInner::default())),
         }
     }
 }
 
+#[derive(Default)]
+pub struct QueueInner {
+    jobs: Vec<DownloadJob>,
+    next_id: u64,
+    active: Option<ActiveDownload>,
+    worker_running: bool,
+}
+
 pub struct ActiveDownload {
+    pub job_id: String,
     pub pid: u32,
     pub cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadJob {
+    pub id: String,
+    pub url: String,
+    pub format_id: String,
+    pub title: String,
+    pub status: String,
+    pub percent: Option<f64>,
+    pub speed: Option<String>,
+    pub eta: Option<String>,
+    pub path: Option<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +113,7 @@ pub struct DownloadResult {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DownloadProgress {
+    job_id: String,
     percent: Option<f64>,
     speed: Option<String>,
     eta: Option<String>,
@@ -117,27 +143,85 @@ pub async fn probe_url(url: String) -> Result<Probe, ApiError> {
 }
 
 #[tauri::command]
-pub async fn start_download(
+pub fn enqueue_download(
     app: AppHandle,
     state: State<'_, DownloadState>,
     url: String,
     format_id: String,
-) -> Result<DownloadResult, ApiError> {
-    let active = state.active.clone();
-    tauri::async_runtime::spawn_blocking(move || download_blocking(app, active, url, format_id))
-        .await
-        .map_err(|err| ApiError::msg(format!("Download stopped: {err}")))?
+    title: String,
+) -> Result<DownloadJob, ApiError> {
+    logic::classify(&url)?;
+    let inner = state.inner.clone();
+    let job = {
+        let mut q = lock(&inner);
+        let unfinished = q
+            .jobs
+            .iter()
+            .filter(|j| j.status == "queued" || j.status == "running")
+            .count();
+        if unfinished >= MAX_ACTIVE_QUEUE {
+            return Err(ApiError::msg(format!(
+                "Queue is full ({MAX_ACTIVE_QUEUE}). Wait for a download to finish."
+            )));
+        }
+        q.next_id += 1;
+        let job = DownloadJob {
+            id: q.next_id.to_string(),
+            url: url.trim().to_string(),
+            format_id,
+            title: if title.trim().is_empty() {
+                "Download".into()
+            } else {
+                title
+            },
+            status: "queued".into(),
+            percent: None,
+            speed: None,
+            eta: None,
+            path: None,
+            error: None,
+        };
+        q.jobs.push(job.clone());
+        job
+    };
+    emit_queue(&app, &inner);
+    kick_worker(app, inner);
+    Ok(job)
 }
 
 #[tauri::command]
-pub fn cancel_download(state: State<'_, DownloadState>) -> Result<(), ApiError> {
-    let guard = lock(&state.active);
-    let Some(active) = guard.as_ref() else {
+pub fn list_downloads(state: State<'_, DownloadState>) -> Result<Vec<DownloadJob>, ApiError> {
+    Ok(lock(&state.inner).jobs.clone())
+}
+
+#[tauri::command]
+pub fn cancel_download(
+    app: AppHandle,
+    state: State<'_, DownloadState>,
+    job_id: String,
+) -> Result<(), ApiError> {
+    let inner = state.inner.clone();
+    let mut q = lock(&inner);
+    let Some(job) = q.jobs.iter_mut().find(|j| j.id == job_id) else {
         return Ok(());
     };
-    active.cancelled.store(true, Ordering::SeqCst);
-    if active.pid != 0 {
-        signal_stop(active.pid);
+    match job.status.as_str() {
+        "queued" => {
+            job.status = "cancelled".into();
+            drop(q);
+            emit_queue(&app, &inner);
+        }
+        "running" => {
+            if let Some(active) = q.active.as_ref() {
+                if active.job_id == job_id {
+                    active.cancelled.store(true, Ordering::SeqCst);
+                    if active.pid != 0 {
+                        signal_stop(active.pid);
+                    }
+                }
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -272,15 +356,78 @@ fn parse_probe(site: logic::Site, stdout: &str) -> Result<Probe, ApiError> {
     })
 }
 
+fn kick_worker(app: AppHandle, inner: Arc<Mutex<QueueInner>>) {
+    {
+        let mut q = lock(&inner);
+        if q.worker_running {
+            return;
+        }
+        if !q.jobs.iter().any(|j| j.status == "queued") {
+            return;
+        }
+        q.worker_running = true;
+    }
+    std::thread::spawn(move || {
+        loop {
+            let next = {
+                let mut q = lock(&inner);
+                match q.jobs.iter_mut().find(|j| j.status == "queued") {
+                    Some(job) => {
+                        job.status = "running".into();
+                        Some((job.id.clone(), job.url.clone(), job.format_id.clone()))
+                    }
+                    None => {
+                        q.worker_running = false;
+                        None
+                    }
+                }
+            };
+            let Some((job_id, url, format_id)) = next else {
+                break;
+            };
+            emit_queue(&app, &inner);
+            let result = download_blocking(app.clone(), inner.clone(), job_id.clone(), url, format_id);
+            {
+                let mut q = lock(&inner);
+                if let Some(job) = q.jobs.iter_mut().find(|j| j.id == job_id) {
+                    match &result {
+                        Ok(done) => {
+                            job.status = "done".into();
+                            job.path = done.path.clone().or_else(|| Some(done.folder.clone()));
+                            job.percent = Some(100.0);
+                            job.speed = None;
+                            job.eta = None;
+                            job.error = None;
+                        }
+                        Err(err) if err.cancelled => {
+                            job.status = "cancelled".into();
+                            job.error = None;
+                        }
+                        Err(err) => {
+                            job.status = "failed".into();
+                            job.error = Some(err.message.clone());
+                        }
+                    }
+                }
+                q.active = None;
+            }
+            emit_queue(&app, &inner);
+        }
+    });
+}
+
+fn emit_queue(app: &AppHandle, inner: &Mutex<QueueInner>) {
+    let jobs = lock(inner).jobs.clone();
+    let _ = app.emit("download-queue", jobs);
+}
+
 fn download_blocking(
     app: AppHandle,
-    active: Arc<Mutex<Option<ActiveDownload>>>,
+    inner: Arc<Mutex<QueueInner>>,
+    job_id: String,
     url: String,
     format_id: String,
 ) -> Result<DownloadResult, ApiError> {
-    if lock(&active).is_some() {
-        return Err(ApiError::msg("A download is already running."));
-    }
     let site = logic::classify(&url)?;
     let settings = load_settings()?;
     let folder = settings.save_dir.clone();
@@ -289,9 +436,9 @@ fn download_blocking(
     }
     std::fs::create_dir_all(&folder)?;
     let ffmpeg = paths::tool_path("ffmpeg")?.is_file();
-    let plan = logic::download_plan(&format_id, ffmpeg)?;
+    let plan = logic::download_plan(&format_id, ffmpeg, site)?;
     let args = download_args(&plan, &folder, &url, false);
-    let first = stream_download(&app, &active, &args)?;
+    let first = stream_download(&app, &inner, &job_id, &args)?;
     if first.cancelled {
         return Err(ApiError::cancelled(first.log));
     }
@@ -303,7 +450,7 @@ fn download_blocking(
     }
     if logic::wants_impersonation(site, &first.log) {
         let retry_args = download_args(&plan, &folder, &url, true);
-        let second = stream_download(&app, &active, &retry_args)?;
+        let second = stream_download(&app, &inner, &job_id, &retry_args)?;
         if second.cancelled {
             return Err(ApiError::cancelled(second.log));
         }
@@ -335,10 +482,12 @@ fn download_args(
         folder.to_string(),
         "-o".into(),
         "%(title)s [%(id)s].%(ext)s".into(),
-        "--embed-metadata".into(),
         "--print".into(),
         "after_move:GET_FILE:%(filepath)s".into(),
     ];
+    if plan.embed_metadata {
+        args.push("--embed-metadata".into());
+    }
     if plan.merge_mp4 {
         args.push("--merge-output-format".into());
         args.push("mp4".into());
@@ -366,7 +515,8 @@ struct StreamEnd {
 
 fn stream_download(
     app: &AppHandle,
-    active: &Arc<Mutex<Option<ActiveDownload>>>,
+    inner: &Arc<Mutex<QueueInner>>,
+    job_id: &str,
     args: &[String],
 ) -> Result<StreamEnd, ApiError> {
     let mut cmd = ytdlp_command(args)?;
@@ -378,14 +528,9 @@ fn stream_download(
     let pid = child.id();
     let cancelled = Arc::new(AtomicBool::new(false));
     {
-        let mut guard = lock(active);
-        if guard.is_some() {
-            drop(guard);
-            signal_stop(pid);
-            let _ = child.wait();
-            return Err(ApiError::msg("A download is already running."));
-        }
-        *guard = Some(ActiveDownload {
+        let mut q = lock(inner);
+        q.active = Some(ActiveDownload {
+            job_id: job_id.to_string(),
             pid,
             cancelled: cancelled.clone(),
         });
@@ -398,21 +543,34 @@ fn stream_download(
     let stderr = child.stderr.take();
     let log: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let saved: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    // stdout/stderr both emit; keep last % so non-progress lines do not wipe the bar
+    let last: Arc<Mutex<logic::ProgressSnap>> = Arc::new(Mutex::new(logic::ProgressSnap {
+        percent: None,
+        speed: None,
+        eta: None,
+    }));
 
+    let job_id_owned = job_id.to_string();
     let app_out = app.clone();
     let log_out = log.clone();
     let saved_out = saved.clone();
+    let last_out = last.clone();
+    let inner_out = inner.clone();
+    let job_out = job_id_owned.clone();
     let stdout_thread = std::thread::spawn(move || {
         if let Some(pipe) = stdout {
-            read_pipe(pipe, &app_out, &log_out, &saved_out);
+            read_pipe(pipe, &app_out, &log_out, &saved_out, &last_out, &inner_out, &job_out);
         }
     });
     let app_err = app.clone();
     let log_err = log.clone();
     let saved_err = saved.clone();
+    let last_err = last.clone();
+    let inner_err = inner.clone();
+    let job_err = job_id_owned;
     let stderr_thread = std::thread::spawn(move || {
         if let Some(pipe) = stderr {
-            read_pipe(pipe, &app_err, &log_err, &saved_err);
+            read_pipe(pipe, &app_err, &log_err, &saved_err, &last_err, &inner_err, &job_err);
         }
     });
 
@@ -423,10 +581,6 @@ fn stream_download(
     let was_cancelled = cancelled.load(Ordering::SeqCst);
     let path = lock(&saved).clone();
     let log_text = lock(&log).clone();
-    {
-        let mut guard = lock(active);
-        *guard = None;
-    }
     Ok(StreamEnd {
         ok: code == 0,
         cancelled: was_cancelled,
@@ -440,14 +594,18 @@ fn read_pipe(
     app: &AppHandle,
     log: &Arc<Mutex<String>>,
     saved: &Arc<Mutex<Option<String>>>,
+    last: &Arc<Mutex<logic::ProgressSnap>>,
+    inner: &Arc<Mutex<QueueInner>>,
+    job_id: &str,
 ) {
     let mut reader = std::io::BufReader::new(pipe);
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) => break,
-            Ok(_) => {}
+        // yt-dlp may still use \r without a following \n on some lines
+        match read_progress_chunk(&mut reader, &mut buf) {
+            Ok(false) => break,
+            Ok(true) => {}
             Err(_) => break,
         }
         let line = String::from_utf8_lossy(&buf).trim().to_string();
@@ -466,17 +624,53 @@ fn read_pipe(
             text.push('\n');
         }
         let snap = logic::parse_progress(&line);
+        let (percent, speed, eta) = {
+            let mut held = lock(last);
+            if snap.percent.is_some() {
+                held.percent = snap.percent;
+            }
+            if snap.speed.is_some() {
+                held.speed = snap.speed.clone();
+            }
+            if snap.eta.is_some() {
+                held.eta = snap.eta.clone();
+            }
+            (held.percent, held.speed.clone(), held.eta.clone())
+        };
+        {
+            let mut q = lock(inner);
+            if let Some(job) = q.jobs.iter_mut().find(|j| j.id == job_id) {
+                job.percent = percent;
+                job.speed = speed.clone();
+                job.eta = eta.clone();
+            }
+        }
         let status = clip(&line, 180);
         let _ = app.emit(
             "download-progress",
             DownloadProgress {
-                percent: snap.percent,
-                speed: snap.speed,
-                eta: snap.eta,
+                job_id: job_id.to_string(),
+                percent,
+                speed,
+                eta,
                 status,
                 line,
             },
         );
+    }
+}
+
+fn read_progress_chunk(
+    reader: &mut impl std::io::BufRead,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte)? {
+            0 => return Ok(!buf.is_empty()),
+            _ if byte[0] == b'\n' || byte[0] == b'\r' => return Ok(true),
+            _ => buf.push(byte[0]),
+        }
     }
 }
 
@@ -508,12 +702,15 @@ fn ytdlp_command(extra: &[String]) -> Result<Command, ApiError> {
     }
     let settings = load_settings()?;
     let mut cmd = Command::new(binary);
+    // Piped stderr is block-buffered in Python; without this, % never reaches the UI live.
+    cmd.env("PYTHONUNBUFFERED", "1");
     cmd.arg("--ignore-config")
         .arg("--no-playlist")
         .arg("--no-mtime")
         .arg("--restrict-filenames")
         .arg("--no-warnings")
         .arg("--no-colors")
+        .arg("--progress")
         .arg("--newline");
     if let Some(runtime) = js_runtime_arg()? {
         cmd.arg("--js-runtimes").arg(runtime);

@@ -46,12 +46,21 @@ export type Settings = {
   lastUrl: string;
 };
 
-export type DownloadResult = {
+export type DownloadJob = {
+  id: string;
+  url: string;
+  formatId: string;
+  title: string;
+  status: "queued" | "running" | "done" | "failed" | "cancelled" | string;
+  percent: number | null;
+  speed: string | null;
+  eta: string | null;
   path: string | null;
-  folder: string;
+  error: string | null;
 };
 
 export type DownloadProgress = {
+  jobId: string;
   percent: number | null;
   speed: string | null;
   eta: string | null;
@@ -79,12 +88,20 @@ export function probeUrl(url: string): Promise<Probe> {
   return invoke("probe_url", { url });
 }
 
-export function startDownload(url: string, formatId: string): Promise<DownloadResult> {
-  return invoke("start_download", { url, formatId });
+export function enqueueDownload(
+  url: string,
+  formatId: string,
+  title: string,
+): Promise<DownloadJob> {
+  return invoke("enqueue_download", { url, formatId, title });
 }
 
-export function cancelDownload(): Promise<void> {
-  return invoke("cancel_download");
+export function listDownloads(): Promise<DownloadJob[]> {
+  return invoke("list_downloads");
+}
+
+export function cancelDownload(jobId: string): Promise<void> {
+  return invoke("cancel_download", { jobId });
 }
 
 export function updateYtDlp(): Promise<string> {
@@ -101,4 +118,10 @@ export function onDownloadProgress(
   handler: (progress: DownloadProgress) => void,
 ): Promise<UnlistenFn> {
   return listen<DownloadProgress>("download-progress", (event) => handler(event.payload));
+}
+
+export function onDownloadQueue(
+  handler: (jobs: DownloadJob[]) => void,
+): Promise<UnlistenFn> {
+  return listen<DownloadJob[]>("download-queue", (event) => handler(event.payload));
 }

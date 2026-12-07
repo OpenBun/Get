@@ -179,18 +179,69 @@ fieldset {
 .tools { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 12px; }
 .tool-line { justify-content: space-between; font-size: 0.92rem; }
 
+.progress-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.section-title {
+  margin: 0;
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+
+.job-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.job-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.job-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.job-main strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.job-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .bar {
-  height: 6px;
+  height: 8px;
   background: #101210;
   border-radius: 99px;
   overflow: hidden;
-  margin-top: 6px;
 }
 
 .bar span {
   display: block;
   height: 100%;
   background: var(--button);
+  transition: width 120ms linear;
+}
+
+.progress-block .status {
+  font-variant-numeric: tabular-nums;
 }
 
 .foot {
